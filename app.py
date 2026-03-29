@@ -4,7 +4,8 @@ from flask_cors import CORS
 import pymysql
 
 app = Flask(__name__)
-CORS(app)
+# 明确为所有 /api/* 开启跨域，避免异常时浏览器只看到“缺少 CORS 头”
+CORS(app, resources={r"/api/*": {"origins": "*"}})
 
 # 简单密码验证
 PASSWORD = "ewq123ewq"  # 默认密码，可修改
@@ -49,35 +50,61 @@ def get_notes():
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
+            # 先尝试 FULLTEXT；如果数据库还未创建 FULLTEXT 索引，会抛错并回退到 LIKE
+            fulltext_supported = bool(keyword)
+            
+            # 构建 WHERE + 参数（FULLTEXT 版本）
+            def build_query(where_clause, params):
+                count_sql = f"SELECT COUNT(*) as total FROM notes WHERE {where_clause}"
+                cursor.execute(count_sql, params)
+                total = cursor.fetchone()['total']
+
+                offset = page * size
+                sql = f"""
+                    SELECT id, category, title,
+                           CASE
+                             WHEN CHAR_LENGTH(content) > 200 THEN CONCAT(SUBSTRING(content, 1, 200), '...')
+                             ELSE content
+                           END as summary,
+                           tags, source,
+                           DATE_FORMAT(created_at, '%%Y-%%m-%%d %%H:%%i:%%s') as createdAt,
+                           DATE_FORMAT(updated_at, '%%Y-%%m-%%d %%H:%%i:%%s') as updatedAt
+                    FROM notes
+                    WHERE {where_clause}
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s OFFSET %s
+                """
+                cursor.execute(sql, params + [size, offset])
+                notes = cursor.fetchall()
+                return total, notes
+
             conditions = []
             params = []
-            
             if category:
                 conditions.append("category = %s")
                 params.append(category)
-            
+
             if keyword:
-                conditions.append("(title LIKE %s OR content LIKE %s)")
-                params.extend([f'%{keyword}%', f'%{keyword}%'])
-            
+                conditions.append("MATCH(title, content) AGAINST (%s IN NATURAL LANGUAGE MODE)")
+                params.append(keyword)
+
             where_clause = " AND ".join(conditions) if conditions else "1=1"
-            
-            count_sql = f"SELECT COUNT(*) as total FROM notes WHERE {where_clause}"
-            cursor.execute(count_sql, params)
-            total = cursor.fetchone()['total']
-            
-            offset = page * size
-            sql = f"""
-                SELECT id, category, title, content, tags, source, 
-                       DATE_FORMAT(created_at, '%%Y-%%m-%%d %%H:%%i:%%s') as createdAt,
-                       DATE_FORMAT(updated_at, '%%Y-%%m-%%d %%H:%%i:%%s') as updatedAt
-                FROM notes 
-                WHERE {where_clause}
-                ORDER BY created_at DESC
-                LIMIT %s OFFSET %s
-            """
-            cursor.execute(sql, params + [size, offset])
-            notes = cursor.fetchall()
+
+            try:
+                total, notes = build_query(where_clause, params)
+            except pymysql.MySQLError:
+                # FULLTEXT 索引未建好等情况会导致这里失败，回退到 LIKE，避免 500
+                conditions = []
+                params = []
+                if category:
+                    conditions.append("category = %s")
+                    params.append(category)
+                if keyword:
+                    conditions.append("(title LIKE %s OR content LIKE %s)")
+                    params.extend([f'%{keyword}%', f'%{keyword}%'])
+
+                where_clause = " AND ".join(conditions) if conditions else "1=1"
+                total, notes = build_query(where_clause, params)
             
             return jsonify({
                 'content': notes,
@@ -86,6 +113,33 @@ def get_notes():
                 'size': size,
                 'totalPages': (total + size - 1) // size
             })
+    finally:
+        conn.close()
+
+@app.route('/api/notes/recent-updates', methods=['GET'])
+def recent_updates():
+    limit = int(request.args.get('limit', 10))
+    limit = max(1, min(limit, 50))
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT id, category, title,
+                       CASE
+                         WHEN CHAR_LENGTH(content) > 200 THEN CONCAT(SUBSTRING(content, 1, 200), '...')
+                         ELSE content
+                       END as summary,
+                       tags, source,
+                       DATE_FORMAT(created_at, '%%Y-%%m-%%d %%H:%%i:%%s') as createdAt,
+                       DATE_FORMAT(updated_at, '%%Y-%%m-%%d %%H:%%i:%%s') as updatedAt
+                FROM notes
+                ORDER BY updated_at DESC, id DESC
+                LIMIT %s
+            """, (limit,))
+            notes = cursor.fetchall()
+
+            return jsonify({'content': notes})
     finally:
         conn.close()
 
